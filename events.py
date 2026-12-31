@@ -76,7 +76,11 @@ def log_subscriber(event: AgentEvent) -> None:
         print(f"\n{tag}--- 开始第 {event.turn} 轮决策 ---")
     elif event.type == "message_end":
         role = event.get("role", "assistant")
-        if role == "user":
+        if role == "system":
+            print("初始化系统提示（首条会话消息）")
+        elif role == "tool":
+            print(f"{tag}回填工具结果: {str(event.get('content', ''))[:100]}")
+        elif role == "user":
             print(f"{tag}注入用户消息: {str(event.get('content', ''))[:100]}")
         else:
             names = [c["function"]["name"] for c in event.get("tool_calls", [])]

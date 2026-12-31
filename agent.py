@@ -37,6 +37,7 @@ import llm
 from events import AgentEvent, EventBus, log_subscriber
 from messages import ConvertToLlm, TransformContext, build_llm_messages
 from queues import PendingMessageQueue, QueueMode
+from session_store import SessionManager
 from tools.contract import ToolResult, ValidationError, format_error, validate_arguments
 from tools.registry import TOOLS, all_schemas, get_tool
 
@@ -157,8 +158,9 @@ class AgentSession:
     - `steering` / `follow_up`：两条待注入队列（queues.py）
     - `_aborted`：中止标志；中止只结束当前 run，**不清队列**
     - 可注入的 `chat` / `hooks` / `events` / `transform_context` / `convert_to_llm`
-
-    注意：这里还没有会话持久化（JSONL），那是后续批次的事；本类的"会话"指运行期状态。
+    - 可选的 `session_manager`（批次三，功能 9/10/11）：挂上后每条消息经
+      `message_end` 事件订阅者写入 append-only JSONL，`run()` 从树投影恢复历史。
+      不传时行为与批次二完全一致（纯运行期会话）。
     """
 
     def __init__(
@@ -171,6 +173,7 @@ class AgentSession:
         queue_mode: QueueMode = "one-at-a-time",
         transform_context: TransformContext | None = None,
         convert_to_llm: ConvertToLlm | None = None,
+        session_manager: SessionManager | None = None,
     ):
         self.chat = chat or llm.chat
         self.hooks = hooks
@@ -178,6 +181,11 @@ class AgentSession:
         self.max_turns = max_turns
         self.transform_context = transform_context
         self.convert_to_llm = convert_to_llm
+        self.session_manager = session_manager
+        # ★ 批次一事件流设计的收益在这里兑现：pi 在 message_end 事件里落盘，
+        #   我们也挂一个订阅者，循环/工具/队列都不需要知道持久化的存在。
+        if self.session_manager is not None:
+            self.bus.subscribe(self._persistence_subscriber)
 
         self.messages: list[dict] = []
         # 队列是内部实现；对外只暴露 steer()/follow_up() 方法与两个只读 peek 属性。
@@ -213,8 +221,41 @@ class AgentSession:
 
         它**不直接给模型**：由 convert_to_llm 决定是转成 user 文本还是丢弃。
         扩展注入上下文、UI 状态消息、将来的压缩摘要都走这个入口。
+        这是同步 API（可能在 run 之外调用），所以直接落盘而不走事件订阅者。
         """
-        self.messages.append(message)
+        self._append_message_sync(message)
+
+    def branch(self, entry_id: str) -> None:
+        """★ 功能 11：回到某一轮重试 = 把叶子指针挪过去 + 用投影刷新内部历史。
+
+        旧分支的 entry 原地保留在 JSONL 里（append-only，文件行数只增不减）。
+        下一次 `run()` 会看到「从根到新叶子」这条路径上的消息。
+        """
+        if self.session_manager is None:
+            raise RuntimeError("需要先传 session_manager 才能分支")
+        self.session_manager.branch(entry_id)
+        self.messages = self.session_manager.build_projection()
+
+    def branch_with_summary(self, entry_id: str, summary: str) -> None:
+        """分支时追加一条摘要，让新分支模型知道被放弃的分支探索过什么。
+
+        摘要以 `{"role": "summary"}` 出现在投影里，经 convert_to_llm 变成一条
+        user 文本——正好把功能 8 的边界和功能 11 的分支串起来（pi 的 branchWithSummary）。
+        """
+        if self.session_manager is None:
+            raise RuntimeError("需要先传 session_manager 才能分支")
+        old_leaf = self.session_manager.get_leaf_id()
+        self.branch(entry_id)
+        self.session_manager.append_branch_summary(old_leaf, summary)
+        self.messages = self.session_manager.build_projection()
+
+    def session_entries(self) -> list[dict]:
+        """返回会话树里的全部 entry（教学/调试/用例观察用）。"""
+        return self.session_manager.get_entries() if self.session_manager else []
+
+    def session_tree(self) -> dict[str, list[str]]:
+        """返回 `id → 子节点 id 列表`，看分支形状用。"""
+        return self.session_manager.get_tree() if self.session_manager else {}
 
     def abort(self) -> None:
         """中止当前 run；**不清队列**（pi 同款语义）。
@@ -230,11 +271,36 @@ class AgentSession:
 
     # ---------- 内部：事件、边界、工具批次 ----------
 
-    async def _emit_user_message(self, msg: dict, turn: int) -> None:
-        """注入的用户消息也要发 message_end 事件（阶段三的会话持久化会在这里落盘）。"""
+    def _persistence_subscriber(self, event: AgentEvent) -> None:
+        """★ 唯一的落盘动作：订阅 message_end，把完整消息写成一条 session entry。
+
+        pi 的 `AgentSession._handleAgentEvent` 就是这么做的。事件流设计的收益在此兑现：
+        想换存储（数据库、远程），换这个订阅者即可，循环一行不改。
+        """
+        if event.type == "message_end" and event.get("message") is not None:
+            self.session_manager.append_message(event.get("message"))
+
+    def _append_message_sync(self, msg: dict) -> None:
+        """同步版消息入口（inject 等同步 API 用）：进历史 + 直接落盘，不发事件。"""
+        self.messages.append(msg)
+        if self.session_manager is not None:
+            self.session_manager.append_message(msg)
+
+    async def _append_message(self, msg: dict, turn: int) -> None:
+        """★ 统一的异步消息入口：进内部历史 + 发 message_end（订阅者负责持久化）。"""
+        self.messages.append(msg)
+        await self._emit_message_end(msg, turn)
+
+    async def _emit_message_end(self, msg: dict, turn: int) -> None:
+        """发一条完整的 message_end 事件；data.message 是给持久化订阅者看的原对象。"""
         await self.bus.emit(AgentEvent(
             "message_end", turn,
-            {"role": "user", "content": msg.get("content"), "tool_calls": []},
+            {
+                "role": msg.get("role"),
+                "content": msg.get("content"),
+                "tool_calls": msg.get("tool_calls", []),
+                "message": msg,
+            },
         ))
 
     async def _drain(self, queue: PendingMessageQueue, name: str, turn: int) -> list[dict]:
@@ -252,8 +318,7 @@ class AgentSession:
                 "contents": [m.get("content") for m in msgs],
             }))
             for msg in msgs:
-                self.messages.append(msg)
-                await self._emit_user_message(msg, turn)
+                await self._append_message(msg, turn)
         return msgs
 
     async def _call_llm(self, turn: int) -> llm.LLMResponse:
@@ -311,7 +376,7 @@ class AgentSession:
                 },
             ))
             # 下一轮 LLM 通过这条消息看到工具结果（或错误原因）
-            self.messages.append(result.to_message(tc.id))
+            await self._append_message(result.to_message(tc.id), turn)
         return len(results)
 
     async def _fill_aborted_tool_results(self, turn: int) -> None:
@@ -334,7 +399,7 @@ class AgentSession:
             if call_id in answered:
                 continue
             result = ToolResult.error("调用被中止，该工具未执行。", stage="aborted")
-            self.messages.append(result.to_message(call_id))
+            await self._append_message(result.to_message(call_id), turn)
             await self.bus.emit(AgentEvent("tool_execution_end", turn, {
                 "name": call.get("function", {}).get("name"),
                 "is_error": True, "content": result.content, "details": result.details,
@@ -365,12 +430,15 @@ class AgentSession:
         try:
             await self.bus.emit(AgentEvent("run_start", data={"query": user_query}))
 
-            # 第一次 run 才有 system；后续 run 复用同一份内部历史 → 多轮对话记忆
+            # ★ 功能 9：挂了 session_manager 就从 JSONL 树的投影恢复历史
+            #   （首次 run 或重启进程都走这里），否则沿用运行期的 self.messages。
+            if not self.messages and self.session_manager is not None:
+                self.messages = self.session_manager.build_projection()
+            # 没有历史时才加 system；后续 run 复用同一份历史 → 多轮对话记忆
             if not self.messages:
-                self.messages.append({"role": "system", "content": SYSTEM_PROMPT})
+                await self._append_message({"role": "system", "content": SYSTEM_PROMPT}, 0)
             initial = {"role": "user", "content": user_query}
-            self.messages.append(initial)
-            await self._emit_user_message(initial, 0)
+            await self._append_message(initial, 0)
 
             # 启动时无条件查一次 steering：用户可能在等待启动时就插话了
             pending = await self._drain(self._steering, "steering", 0)
@@ -400,13 +468,9 @@ class AgentSession:
                         }))
                         return f"模型调用失败（{resp.stop_reason}）：{resp.error_message}"
 
-                    # ② 记录：assistant 消息（含 tool_calls 原始 id）先进历史
-                    self.messages.append(resp.message)
-                    await self.bus.emit(AgentEvent("message_end", turn, {
-                        "role": "assistant",
-                        "content": resp.content,
-                        "tool_calls": resp.message.get("tool_calls", []),
-                    }))
+                    # ② 记录：assistant 消息（含 tool_calls 原始 id）先进历史，
+                    #    再由 message_end 订阅者写成 JSONL entry
+                    await self._append_message(resp.message, turn)
 
                     if not resp.tool_calls:
                         # 终止条件①：模型不再调工具
@@ -451,15 +515,16 @@ async def run_agent(
     transform_context: TransformContext | None = None,
     convert_to_llm: ConvertToLlm | None = None,
     queue_mode: QueueMode = "one-at-a-time",
+    session_manager: SessionManager | None = None,
 ) -> str:
     """兼容原始 demo 的函数式入口：内部就是「建一个 AgentSession 并 run 一次」。
 
-    想在运行中 steer / follow_up / abort，直接自己构造 AgentSession 使用。
+    想在运行中 steer / follow_up / abort、或用到会话树分支，直接构造 AgentSession 使用。
     """
     session = AgentSession(
         chat=chat, hooks=hooks, events=events, max_turns=max_turns,
         transform_context=transform_context, convert_to_llm=convert_to_llm,
-        queue_mode=queue_mode,
+        queue_mode=queue_mode, session_manager=session_manager,
     )
     return await session.run(user_query)
 
