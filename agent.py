@@ -10,14 +10,22 @@ Agent 的"自主性"完全来自这个循环：LLM 决定调什么工具、何�
   ④ 回填：把每个工具结果作为 tool 消息追加进 messages
   ⑤ 循环：回到 ①，直到模型给出最终答案或达到轮数上限
 
-★ 批次一在保留这五步骨架的前提下，补齐了四件工程化的事（参考 pi-agent-core）：
-  1. chat 是**可注入的 StreamFn**：失败不抛异常，编码成 stop_reason（llm.py）
+批次一（保留五步骨架，补齐循环与外界的接口）：
+  1. chat 是可注入的 StreamFn：失败编码成 stop_reason，不抛异常（llm.py）
   2. 循环只 emit 事件，日志/测试/未来的 UI 都是订阅者（events.py）
-  3. 工具调用走统一契约：参数校验 → before 钩子 → execute → after 钩子 → 结构化结果
-     （tools/contract.py），任何失败都变成 is_error 的 toolResult 回给模型
-  4. 并行执行采用**顺序准备 / 并发执行 / 源序落结果**三段式（pi agent-loop.ts:592）
+  3. 工具调用走统一契约：校验 → before 钩子 → execute → after 钩子 → 结构化结果
+     （tools/contract.py，功能 4 的 content/details/isError 也在这里）
+  4. 并行三段式：顺序准备 / 并发执行 / 源序落结果（功能 6）
 
-教学文档见 docs/batch1-stream-events-and-tool-contract.md。
+★ 批次二（功能 7、8）：
+  7. `AgentSession` 持有状态、两条队列和 abort 标志；`run()` 是**双层循环**：
+     内层 turn 由「有无 tool_calls + steering 队列」决定，外层 run 由 follow-up 队列决定。
+     用户消息只在 **turn 边界**注入，绝不插在 toolCall 与 toolResult 之间。
+  8. 两层消息类型 + 唯一边界：`transform_context`（改内容）→ `convert_to_llm`（改类型）
+     → chat（messages.py）。循环/队列/事件只认应用内部消息，发给模型的只是历史的一次投影。
+
+教学文档：docs/batch1-stream-events-and-tool-contract.md
+          docs/batch2-turn-queues-and-context-boundary.md
 """
 
 import asyncio
@@ -27,6 +35,8 @@ from typing import Awaitable, Callable
 
 import llm
 from events import AgentEvent, EventBus, log_subscriber
+from messages import ConvertToLlm, TransformContext, build_llm_messages
+from queues import PendingMessageQueue, QueueMode
 from tools.contract import ToolResult, ValidationError, format_error, validate_arguments
 from tools.registry import TOOLS, all_schemas, get_tool
 
@@ -39,7 +49,7 @@ SYSTEM_PROMPT = """你是一个研究助手，可以调用工具来回答问题�
 3. 工具返回结果不足以回答时，可以更换关键词重试，或换用其他工具。
 4. 信息充分后，直接给出最终答案，不要再调用工具。"""
 
-MAX_TURNS = 8  # 终止条件②：轮数上限，防止模型陷入无限调工具的死循环
+MAX_TURNS = 8  # 硬上限：跨整个 run 累计的 turn 数，防死循环（也防 follow-up 无限排队）
 
 # 可注入的"调一次模型"函数（pi 叫 StreamFn）。测试时换成脚本化假 LLM 即可零成本验证循环。
 ChatFn = Callable[[list[dict], list[dict] | None], Awaitable[llm.LLMResponse]]
@@ -65,7 +75,7 @@ class Hooks:
 def prepare_tool_call(
     tc: llm.ToolCall, hooks: Hooks | None
 ) -> tuple[dict | None, ToolResult | None]:
-    """★ 准备阶段（串行）：解析参数 → 找工具 → schema 校验 → before 钩子。
+    """★ 准备阶段（串行，功能 6 的第一段）：解析 → 找工具 → 校验 → before 钩子。
 
     返回 `(args, immediate)`：
     - `immediate` 不为空 = 不用执行了，这就是本调用的结果（四种"短路"之一）；
@@ -112,7 +122,7 @@ def prepare_tool_call(
 
 
 async def execute_tool_call(tc: llm.ToolCall, args: dict) -> ToolResult:
-    """★ 执行阶段（可并发）：调真正的 handler，任何异常都转成错误结果。"""
+    """★ 执行阶段（可并发，功能 6 的第二段）：调真正的 handler，异常转成错误结果。"""
     try:
         handler = TOOLS[tc.function.name]["handler"]
         out = await handler(**args)  # 所有 handler 统一 async 签名
@@ -135,66 +145,137 @@ async def _run_prepared(
     return await execute_tool_call(tc, args or {})
 
 
-async def run_agent(
-    user_query: str,
-    max_turns: int = MAX_TURNS,
-    *,
-    chat: ChatFn | None = None,
-    hooks: Hooks | None = None,
-    events: EventBus | None = None,
-) -> str:
-    """运行一次完整的 Agent 对话，返回最终答案。
+class AgentSession:
+    """★ 运行期会话：把「状态、队列、abort」从循环函数里抽出来（对应 pi 的 `Agent` 类）。
 
-    后三个参数都是**可注入的**，不传时行为与原始 demo 完全一致：
-    - `chat`：替换"调一次模型"（测试用假 LLM，零 API key 验证循环）
-    - `hooks`：工具执行前后的拦截点
-    - `events`：自定义事件总线（不传则挂默认日志订阅者）
+    为什么需要对象而不是一个 `run_agent()` 函数：
+    `steer()` / `follow_up()` / `abort()` 必须在 **run 还在进行中**被外部调用
+    （另一个协程、UI 线程、Ctrl-C 回调），只有持有会话对象才能做到。
+
+    持有的东西：
+    - `messages`：应用内部历史（AgentMessage），**跨 run 保留** → 顺带得到多轮对话记忆
+    - `steering` / `follow_up`：两条待注入队列（queues.py）
+    - `_aborted`：中止标志；中止只结束当前 run，**不清队列**
+    - 可注入的 `chat` / `hooks` / `events` / `transform_context` / `convert_to_llm`
+
+    注意：这里还没有会话持久化（JSONL），那是后续批次的事；本类的"会话"指运行期状态。
     """
-    chat_fn = chat or llm.chat
-    bus = events or EventBus([log_subscriber])
 
-    await bus.emit(AgentEvent("run_start", data={"query": user_query}))
+    def __init__(
+        self,
+        *,
+        chat: ChatFn | None = None,
+        hooks: Hooks | None = None,
+        events: EventBus | None = None,
+        max_turns: int = MAX_TURNS,
+        queue_mode: QueueMode = "one-at-a-time",
+        transform_context: TransformContext | None = None,
+        convert_to_llm: ConvertToLlm | None = None,
+    ):
+        self.chat = chat or llm.chat
+        self.hooks = hooks
+        self.bus = events or EventBus([log_subscriber])
+        self.max_turns = max_turns
+        self.transform_context = transform_context
+        self.convert_to_llm = convert_to_llm
 
-    messages: list[dict] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": user_query},
-    ]
+        self.messages: list[dict] = []
+        # 队列是内部实现；对外只暴露 steer()/follow_up() 方法与两个只读 peek 属性。
+        # （pi 的 Agent 类同样把队列设为私有，AgentSession 另做一份文本镜像给 UI）
+        self._steering = PendingMessageQueue(queue_mode)
+        self._follow_up = PendingMessageQueue(queue_mode)
+        self._aborted = False
+        self._running = False
+        self.final_answer: str | None = None
 
-    for turn in range(1, max_turns + 1):
-        await bus.emit(AgentEvent("turn_start", turn))
+    # ---------- 外部同步 API：都不需要 await，可在 run 进行中调用 ----------
 
-        # ① 决策：LLM 根据当前 messages 决定下一步（调用工具 or 直接回答）
-        resp = await chat_fn(messages, all_schemas())
+    def steer(self, text: str) -> None:
+        """运行中纠偏：当前这批工具执行完、下一次调模型前注入。"""
+        self._steering.enqueue({"role": "user", "content": text})
 
-        # ★ StreamFn 契约的收益在这里兑现：失败不是异常，只是一个字段。
-        #   循环遇到 error / aborted 直接收工，不会执行任何工具、也不会崩进程。
-        if resp.stop_reason in ("error", "aborted"):
-            await bus.emit(
-                AgentEvent(
-                    "agent_end", turn,
-                    {"reason": resp.stop_reason, "error_message": resp.error_message},
-                )
-            )
-            return f"模型调用失败（{resp.stop_reason}）：{resp.error_message}"
+    def follow_up(self, text: str) -> None:
+        """追加任务：当前任务完全结束（模型不再调工具、也没有 steering）后注入。"""
+        self._follow_up.enqueue({"role": "user", "content": text})
 
-        # 终止条件①：模型没有发起工具调用 = 它认为可以给出最终答案了
-        if not resp.tool_calls:
-            await bus.emit(AgentEvent("message_end", turn, {"content": resp.content, "tool_calls": []}))
-            await bus.emit(AgentEvent("agent_end", turn, {"reason": "stop"}))
-            return resp.content or ""
+    @property
+    def queued_steering(self) -> list[dict]:
+        """排队中的 steering 消息（只看不取，UI 显示/测试断言用）。"""
+        return self._steering.peek()
 
-        # ② 记录：先存模型的"调用请求"，tool 结果消息靠 tool_call_id 与之配对
-        messages.append(resp.message)
-        await bus.emit(
-            AgentEvent(
-                "message_end", turn,
-                {"content": resp.content, "tool_calls": resp.message.get("tool_calls", [])},
-            )
+    @property
+    def queued_follow_up(self) -> list[dict]:
+        """排队中的 follow-up 消息（只看不取）。"""
+        return self._follow_up.peek()
+
+    def inject(self, message: dict) -> None:
+        """★ 往内部历史追加一条应用自定义消息（status / summary / note / custom）。
+
+        它**不直接给模型**：由 convert_to_llm 决定是转成 user 文本还是丢弃。
+        扩展注入上下文、UI 状态消息、将来的压缩摘要都走这个入口。
+        """
+        self.messages.append(message)
+
+    def abort(self) -> None:
+        """中止当前 run；**不清队列**（pi 同款语义）。
+
+        循环在调模型前、工具执行前、turn 结束后检查这个标志；
+        排队中的消息下次 `run()` 时依然会被 drain。
+        """
+        self._aborted = True
+
+    def clear_queue(self) -> list[dict]:
+        """显式丢弃两条队列里的消息，返回被丢弃的内容。abort 不会自动调用它。"""
+        return self._steering.clear() + self._follow_up.clear()
+
+    # ---------- 内部：事件、边界、工具批次 ----------
+
+    async def _emit_user_message(self, msg: dict, turn: int) -> None:
+        """注入的用户消息也要发 message_end 事件（阶段三的会话持久化会在这里落盘）。"""
+        await self.bus.emit(AgentEvent(
+            "message_end", turn,
+            {"role": "user", "content": msg.get("content"), "tool_calls": []},
+        ))
+
+    async def _drain(self, queue: PendingMessageQueue, name: str, turn: int) -> list[dict]:
+        """★ 唯一的消息注入点：取队列 → 追加到内部历史 → 发事件。
+
+        调用位置决定语义：
+        - run 启动时查一次 steering（用户可能在等待启动时就输入了）
+        - 每个 turn 结束后查 steering（工具批次之后、下次调模型之前）
+        - 内层循环退出后才查 follow_up（任务完全结束）
+        """
+        msgs = queue.drain()
+        if msgs:
+            await self.bus.emit(AgentEvent("queue_drained", turn, {
+                "queue": name, "count": len(msgs),
+                "contents": [m.get("content") for m in msgs],
+            }))
+            for msg in msgs:
+                self.messages.append(msg)
+                await self._emit_user_message(msg, turn)
+        return msgs
+
+    async def _call_llm(self, turn: int) -> llm.LLMResponse:
+        """★ 功能 8 的唯一边界：内部历史 → transform_context → convert_to_llm → chat。
+
+        `transform_context` 改内容（裁剪、压缩、投影），`convert_to_llm` 改类型
+        （自定义 role → user 文本 / 丢弃）。顺序不能反：先投影再翻译。
+        """
+        projected, llm_messages = build_llm_messages(
+            self.messages, self.transform_context, self.convert_to_llm
         )
+        await self.bus.emit(AgentEvent("context_built", turn, {
+            "before": len(self.messages),
+            "projected": len(projected),
+            "after": len(llm_messages),
+            "roles": [m.get("role") for m in llm_messages],
+        }))
+        return await self.chat(llm_messages, all_schemas())
 
-        # ③ 三段式之一：顺序准备（解析/校验/钩子），并发前先把"能不能执行"确定下来
-        #    stop_reason == "length" 时整批不执行：被截断的响应里，工具参数可能是
-        #    provider 抢救解析出的残缺 JSON（pi agent-loop.ts:488 的同一决策）。
+    async def _execute_tools(self, resp: llm.LLMResponse, turn: int) -> int:
+        """★ 功能 6 三段式 + 功能 4 结构化结果；返回本轮回填的 tool 消息数。"""
+        # 截断响应里的工具参数可能是 provider "抢救解析"的残缺 JSON，整批不执行
         truncated = resp.stop_reason == "length"
         prepared: list[tuple[llm.ToolCall, dict | None, ToolResult | None]] = []
         for tc in resp.tool_calls:
@@ -207,42 +288,180 @@ async def run_agent(
                     ),
                 ))
             else:
-                args, immediate = prepare_tool_call(tc, hooks)
+                args, immediate = prepare_tool_call(tc, self.hooks)
                 prepared.append((tc, args, immediate))
-            await bus.emit(
-                AgentEvent(
-                    "tool_execution_start", turn,
-                    {"name": tc.function.name, "arguments": tc.function.arguments},
-                )
-            )
+            await self.bus.emit(AgentEvent(
+                "tool_execution_start", turn,
+                {"name": tc.function.name, "arguments": tc.function.arguments},
+            ))
 
-        # ③ 三段式之二：真正耗时的 execute 并发跑。gather 按传入顺序返回结果，
-        #    与 resp.tool_calls 源序一一对应（有的 provider 会校验 toolResult 顺序）。
         results = await asyncio.gather(*(_run_prepared(p) for p in prepared))
 
-        # ④ 三段式之三 + 回填：after 钩子改写 → 发事件 → 按源序追加 tool 消息
+        # 按 assistant 消息里的源序发事件、追加 tool 消息（有的 provider 会校验顺序）
         for (tc, _args, _immediate), result in zip(prepared, results):
-            if hooks and hooks.after_tool_call:
-                result = hooks.after_tool_call(tc, result)
-            await bus.emit(
-                AgentEvent(
-                    "tool_execution_end", turn,
-                    {
-                        "name": tc.function.name,
-                        "is_error": result.is_error,
-                        "content": result.content,
-                        "details": result.details,
-                    },
-                )
-            )
-            # 下一轮 LLM 就是通过这条消息看到工具结果（或错误原因）的
-            messages.append(result.to_message(tc.id))
+            if self.hooks and self.hooks.after_tool_call:
+                result = self.hooks.after_tool_call(tc, result)
+            await self.bus.emit(AgentEvent(
+                "tool_execution_end", turn,
+                {
+                    "name": tc.function.name,
+                    "is_error": result.is_error,
+                    "content": result.content,
+                    "details": result.details,
+                },
+            ))
+            # 下一轮 LLM 通过这条消息看到工具结果（或错误原因）
+            self.messages.append(result.to_message(tc.id))
+        return len(results)
 
-        await bus.emit(AgentEvent("turn_end", turn, {"tool_results": len(results)}))
+    async def _fill_aborted_tool_results(self, turn: int) -> None:
+        """★ abort 时给"已发出但没执行"的 toolCall 补占位结果，保证 transcript 合法。
 
-    # ⑤ 达到最大轮数仍未收敛，强制终止
-    await bus.emit(AgentEvent("agent_end", max_turns, {"reason": "max_turns"}))
-    return "已达最大轮数，未能得出结论。"
+        消息协议要求：assistant 的 tool_calls 后面必须跟 tool 结果，否则恢复会话后
+        provider 重放会直接拒绝。工具没跑不等于可以不回填——要回填一条说明
+        「该工具未执行」的错误结果。这也是"失败编码进数据"的又一个例子。
+        """
+        last_assistant = next(
+            (m for m in reversed(self.messages) if m.get("role") == "assistant"), None
+        )
+        if not last_assistant:
+            return
+        answered = {
+            m.get("tool_call_id") for m in self.messages if m.get("role") == "tool"
+        }
+        for call in last_assistant.get("tool_calls", []):
+            call_id = call.get("id")
+            if call_id in answered:
+                continue
+            result = ToolResult.error("调用被中止，该工具未执行。", stage="aborted")
+            self.messages.append(result.to_message(call_id))
+            await self.bus.emit(AgentEvent("tool_execution_end", turn, {
+                "name": call.get("function", {}).get("name"),
+                "is_error": True, "content": result.content, "details": result.details,
+            }))
+
+    async def _abort_if_needed(self, turn: int) -> str | None:
+        """统一的 abort 检查点；返回非 None 表示 run 该结束了。"""
+        if not self._aborted:
+            return None
+        await self._fill_aborted_tool_results(turn)
+        await self.bus.emit(AgentEvent("agent_end", turn, {"reason": "aborted"}))
+        return "已中止（队列中的消息仍保留，可用 session.run() 继续）"
+
+    async def run(self, user_query: str) -> str:
+        """★ 双层循环（对应 pi `agent-loop.ts` 的 runLoop，去掉钩子后约 40 行骨架）。
+
+        外层 while：一次 `run()` 引发的**整个 run**，由 follow-up 队列决定是否再开一轮。
+        内层 while：**turn** 是否继续，条件是「模型还要调工具」或「steering 队列有消息」。
+        turn = 一次模型调用 + 它引发的全部工具执行；run = 若干 turn。
+
+        优先级：steering > follow-up。只要还有工具或 steering，follow-up 就不会被检查。
+        """
+        if self._running:
+            raise RuntimeError("已有 run 在进行中（pi 的 Agent.prompt 同样拒绝并发 run）")
+        self._running = True
+        self._aborted = False  # 每次 run 重置中止标志，但队列保留
+        turn = 0
+        try:
+            await self.bus.emit(AgentEvent("run_start", data={"query": user_query}))
+
+            # 第一次 run 才有 system；后续 run 复用同一份内部历史 → 多轮对话记忆
+            if not self.messages:
+                self.messages.append({"role": "system", "content": SYSTEM_PROMPT})
+            initial = {"role": "user", "content": user_query}
+            self.messages.append(initial)
+            await self._emit_user_message(initial, 0)
+
+            # 启动时无条件查一次 steering：用户可能在等待启动时就插话了
+            pending = await self._drain(self._steering, "steering", 0)
+            has_more_tool_calls = True
+
+            while True:  # 外层：run 是否继续
+                while has_more_tool_calls or pending:  # 内层：turn 是否继续
+                    if turn >= self.max_turns:
+                        await self.bus.emit(AgentEvent("agent_end", turn, {"reason": "max_turns"}))
+                        return "已达最大轮数，未能得出结论。"
+                    turn += 1
+                    await self.bus.emit(AgentEvent("turn_start", turn))
+
+                    if (msg := await self._abort_if_needed(turn)) is not None:
+                        return msg
+
+                    # ① 决策：唯一边界在此，循环全程只带应用内部消息
+                    resp = await self._call_llm(turn)
+
+                    # StreamFn 契约：error / aborted 是硬退出，不执行工具、不看队列
+                    if resp.stop_reason in ("error", "aborted"):
+                        if resp.stop_reason == "aborted":
+                            await self.bus.emit(AgentEvent("agent_end", turn, {"reason": "aborted"}))
+                            return "已中止（队列中的消息仍保留，可用 session.run() 继续）"
+                        await self.bus.emit(AgentEvent("agent_end", turn, {
+                            "reason": resp.stop_reason, "error_message": resp.error_message,
+                        }))
+                        return f"模型调用失败（{resp.stop_reason}）：{resp.error_message}"
+
+                    # ② 记录：assistant 消息（含 tool_calls 原始 id）先进历史
+                    self.messages.append(resp.message)
+                    await self.bus.emit(AgentEvent("message_end", turn, {
+                        "role": "assistant",
+                        "content": resp.content,
+                        "tool_calls": resp.message.get("tool_calls", []),
+                    }))
+
+                    if not resp.tool_calls:
+                        # 终止条件①：模型不再调工具
+                        self.final_answer = resp.content or ""
+                        n_results = 0
+                        has_more_tool_calls = False
+                    else:
+                        # ③④ 执行与回填：abort 后不再动工具（工具的副作用不能打断到一半）
+                        if (msg := await self._abort_if_needed(turn)) is not None:
+                            return msg
+                        n_results = await self._execute_tools(resp, turn)
+                        has_more_tool_calls = n_results > 0
+
+                    await self.bus.emit(AgentEvent("turn_end", turn, {"tool_results": n_results}))
+                    if (msg := await self._abort_if_needed(turn)) is not None:
+                        return msg
+
+                    # ★ turn 边界：工具批次之后、下一次调模型之前，注入 steering
+                    pending = await self._drain(self._steering, "steering", turn)
+
+                # 内层退出 = 没有工具调用、也没有 steering；这时才轮到 follow-up
+                follow = await self._drain(self._follow_up, "follow_up", turn)
+                if follow:
+                    pending = follow
+                    has_more_tool_calls = True
+                    continue
+                break
+
+            await self.bus.emit(AgentEvent("agent_end", turn, {"reason": "stop"}))
+            return self.final_answer or ""
+        finally:
+            self._running = False
+
+
+async def run_agent(
+    user_query: str,
+    max_turns: int = MAX_TURNS,
+    *,
+    chat: ChatFn | None = None,
+    hooks: Hooks | None = None,
+    events: EventBus | None = None,
+    transform_context: TransformContext | None = None,
+    convert_to_llm: ConvertToLlm | None = None,
+    queue_mode: QueueMode = "one-at-a-time",
+) -> str:
+    """兼容原始 demo 的函数式入口：内部就是「建一个 AgentSession 并 run 一次」。
+
+    想在运行中 steer / follow_up / abort，直接自己构造 AgentSession 使用。
+    """
+    session = AgentSession(
+        chat=chat, hooks=hooks, events=events, max_turns=max_turns,
+        transform_context=transform_context, convert_to_llm=convert_to_llm,
+        queue_mode=queue_mode,
+    )
+    return await session.run(user_query)
 
 
 async def execute_tool_safe(tc: llm.ToolCall) -> str:

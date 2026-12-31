@@ -183,7 +183,7 @@ messages.append(result.to_message(tc.id))   # 只有 content 进上下文
 ### 7.1 免 API key、免联网（推荐先跑）
 
 ```bash
-cd /Users/zkx/Desktop/wyb-workspace/mini_agent
+cd /Users/zkx/Desktop/wyb-workspace/mini-agent
 .venv/bin/python examples/verify_batch1.py
 ```
 

@@ -12,6 +12,9 @@
 事件类型约定（data 字段见各 emit 处，教学文档 docs/ 有完整表格）：
     run_start / turn_start / message_end / tool_execution_start /
     tool_execution_end / turn_end / agent_end
+批次二新增：
+    queue_drained  steering/follow-up 队列在 turn 边界被取空
+    context_built  transform_context → convert_to_llm 边界完成，带投影前后的数量/角色
 
 刻意简化：pi 的 EventStream 是 async-iterable（只 push 的流），本 demo 用
 "订阅者列表 + 串行 await"更直观；`await` 的屏障语义与 pi 的 processEvents 一致
@@ -72,11 +75,15 @@ def log_subscriber(event: AgentEvent) -> None:
     elif event.type == "turn_start":
         print(f"\n{tag}--- 开始第 {event.turn} 轮决策 ---")
     elif event.type == "message_end":
-        names = [c["function"]["name"] for c in event.get("tool_calls", [])]
-        if names:
-            print(f"{tag}LLM 决定调用: {', '.join(names)}")
+        role = event.get("role", "assistant")
+        if role == "user":
+            print(f"{tag}注入用户消息: {str(event.get('content', ''))[:100]}")
         else:
-            print(f"{tag}LLM 给出最终答案")
+            names = [c["function"]["name"] for c in event.get("tool_calls", [])]
+            if names:
+                print(f"{tag}LLM 决定调用: {', '.join(names)}")
+            else:
+                print(f"{tag}LLM 给出最终答案")
     elif event.type == "tool_execution_start":
         print(f"{tag}准备执行: {event.get('name')}({event.get('arguments')})")
     elif event.type == "tool_execution_end":
@@ -85,11 +92,19 @@ def log_subscriber(event: AgentEvent) -> None:
         print(f"{tag}{event.get('name')} → [{flag}] {text}...")
     elif event.type == "turn_end":
         print(f"{tag}本轮结束，回填 {event.get('tool_results', 0)} 条工具结果")
+    elif event.type == "queue_drained":
+        print(f"{tag}队列 {event.get('queue')} 注入 {event.get('count')} 条: "
+              f"{' | '.join(str(x) for x in event.get('contents', []))}")
+    elif event.type == "context_built":
+        print(f"{tag}上下文投影: 内部 {event.get('before')} 条 → 发送 {event.get('after')} 条 "
+              f"(roles: {', '.join(event.get('roles', []))})")
     elif event.type == "agent_end":
         reason = event.get("reason")
         if reason == "stop":
             print(f"\nAgent 结束: 模型给出最终答案")
         elif reason == "max_turns":
             print(f"\nAgent 结束: 达到最大轮数，强制终止")
+        elif reason == "aborted":
+            print(f"\nAgent 结束: 已中止（队列里的消息仍保留）")
         else:
             print(f"\nAgent 结束: {reason} — {event.get('error_message')}")
