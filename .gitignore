@@ -1,0 +1,37 @@
+# Python 虚拟环境（体积大、与机器绑定，用 requirements.txt 还原）
+.venv/
+venv/
+env/
+
+# Python 字节码与缓存
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# 本地环境变量 / API Key，绝不入库（示例文件可入库）
+.env
+.env.*
+!.env.example
+
+# 编辑器与系统临时文件
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# 运行时产物与本地会话数据
+*.log
+tmp/
+.cache/
+
+# 本地 Agent 工作记录（仅本机有效，不入库）
+.workbuddy/

@@ -1,0 +1,6 @@
+openai
+numpy
+httpx
+langchain-text-splitters
+# 可选：未配置 TAVILY_API_KEY 时，联网搜索回退到 DuckDuckGo
+ddgs
